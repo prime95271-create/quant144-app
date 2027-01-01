@@ -1,1 +1,1 @@
-{"version": "3.0.0", "build": "2027-01-01", "notes": "위험 온도계 게이지 · A1 변동성 타겟팅 · A2 Maker 기본 비용 · V8+TOP1 50:50"}
+{"version": "3.0.1", "build": "2027-01-01", "notes": "재접속 초기화 수정 — localStorage+IndexedDB 이중 영구저장 · 차트 타임프레임 유지(1m/5m/4H) · 업데이트 시 상태 보존"}

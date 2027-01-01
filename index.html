@@ -210,6 +210,7 @@ button{font-family:inherit}
 .btn-s.primary{background:linear-gradient(180deg, rgba(226,184,87,.26), rgba(226,184,87,.08)); color:#fff3d6; border-color:rgba(226,184,87,.75)}
 .sltp-defgrid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; margin-top:7px}
 .sltp-defgrid .field input{min-height:44px}
+.sltp-defgrid .field label{min-height:24px; line-height:1.25; white-space:normal; word-break:keep-all}
 table.log td.adj{color:#c8b06e}
 
 /* ---------- account panel ---------- */
@@ -947,7 +948,7 @@ table.bt5-rules td:first-child{white-space:nowrap!important; color:#e7d3a1!impor
 
   <footer class="foot">
     <b>PAPER SIMULATION ONLY</b> · 가상 자금 · 실계좌 주문 없음 · 투자 조언 아님<br>
-    <span class="verline">QUANT 144 · ORBIT v3.0.0</span> · 설치형 PWA · 오프라인에서도 앱 화면과 마지막 저장 상태(localStorage)는 그대로 열리고, 시세는 마지막 값 또는 SIMULATED FEED로 표시됩니다<br>
+    <span class="verline">QUANT 144 · ORBIT v3.0.1</span> · 설치형 PWA · 오프라인에서도 앱 화면과 마지막 저장 상태(localStorage)는 그대로 열리고, 시세는 마지막 값 또는 SIMULATED FEED로 표시됩니다<br>
     feed: OKX → BYBIT → BINANCE → COINBASE → KRAKEN 직접 호출(public spot) · fallback: COINGECKO price / SIMULATED FEED<br>
     signal: 4H 300봉(Donchian 120 + TRIX 15 워밍업) + 1D 100봉(확정 일봉만 · TOP1 SMA50) · 차트 타임프레임과 무관하게 항상 4H 기준
   </footer>
@@ -987,7 +988,12 @@ function slipRate() { return SLIP_RATE[CFG.feeMode] != null ? SLIP_RATE[CFG.feeM
 const LOT = 0.001;            // BTC step
 const K_STATE = "orbit:v1:state";
 const K_CFG = "orbit:v1:cfg";
-const K_IV = "orbit.interval";
+const K_IV = "orbit:v1:interval";            /* v3.0.1: sessionStorage → localStorage 이전 (재접속마다 1m 으로 초기화되던 버그 수정) */
+const K_IV_LEGACY = "orbit.interval";        /* v3.0.0 sessionStorage 키 — 첫 부팅 마이그레이션용 폴백으로만 읽는다 */
+const STATE_CAP = {curve: 322, fills: 120, trades: 120};   /* 기존 상한 유지 — 핵심 누적통계(agg·balance·capital)는 별도 보존 */
+const DB_NAME = "quant144-orbit-db", DB_STORE = "kv", DB_VER = 1;
+const STORE = {idb: null, idbOk: false, lsOk: true, ls: null, lastPersistAt: 0, lastErr: null, restoredFromIdb: false, persistGranted: null};
+let booted = false;
 /* Validated 5-way showdown slots (downloads/quant144_showdown_5way.py).
    V8  : 4H Donchian(120) + TRIX(15) breakout · long/short · SL 1.5×ATR14 · no fixed TP · 2.5×ATR14 trailing · Donchian(40) exit
    TOP1: 4H SuperTrend(ATR14×2.0) + completed daily SMA50 · long/cash · vol weight w=min(1, 0.5/rv7d)
@@ -1014,37 +1020,175 @@ function freshState(capital) {
 }
 let S = freshState(CFG.capital);
 
+/* ------------------------------ storage: localStorage + IndexedDB 이중 영구 저장 ------------------------------ */
+function validIv(v) { return v === "1m" || v === "5m" || v === "4h"; }
+function readIvFromStorage() {
+  try { const v = localStorage.getItem(K_IV); if (validIv(v)) return v; } catch (e) { console.warn("[QUANT144] localStorage 읽기 실패 (interval)", e); }
+  try { const v = sessionStorage.getItem(K_IV_LEGACY); if (validIv(v)) return v; } catch (e) {}
+  return "1m";
+}
+/* 안전 상한 — S.curve / S.fills / S.trades 가 무한히 자라 localStorage 용량(5MB)을 넘기지 않게 한다.
+   구조([{t,eq}], [{...fill}], [{...trade}])와 핵심 누적통계(S.agg·balance·capital)는 그대로 보존한다. */
+function trimState() {
+  if (!S) return;
+  if (!Array.isArray(S.curve)) S.curve = [];
+  else if (S.curve.length > STATE_CAP.curve) S.curve.splice(1, S.curve.length - STATE_CAP.curve);   /* 첫 점(초기자본) + 최근 (cap-1) 보존 */
+  if (!Array.isArray(S.fills)) S.fills = [];
+  else if (S.fills.length > STATE_CAP.fills) S.fills.length = STATE_CAP.fills;
+  if (!Array.isArray(S.trades)) S.trades = [];
+  else if (S.trades.length > STATE_CAP.trades) S.trades.length = STATE_CAP.trades;
+}
+function applyCfgObj(c) {
+  if (!c || typeof c !== "object") return false;
+  CFG = Object.assign({}, DEF_CFG, c);
+  if (STRATS.indexOf(CFG.strategy) < 0) CFG.strategy = "V8";   /* legacy S2/S3 → V8 */
+  if (!(CFG.slAtr > 0)) CFG.slAtr = DEF_CFG.slAtr;
+  if (!(CFG.tpAtr > 0)) CFG.tpAtr = DEF_CFG.tpAtr;
+  if (CFG.feeMode !== "taker" && CFG.feeMode !== "maker") CFG.feeMode = DEF_CFG.feeMode;   /* v3 A2: Maker 기본 */
+  if (typeof CFG.volTarget !== "boolean") CFG.volTarget = true;                          /* v3 A1: 기본 ON */
+  if (!isNum(CFG.capital) || CFG.capital <= 0) CFG.capital = DEF_CFG.capital;
+  return true;
+}
+function applyStateObj(s) {
+  if (!s || s.v !== 1) return false;
+  const base = freshState(isNum(s.capital) ? s.capital : CFG.capital);
+  S = Object.assign(base, s);
+  S.agg = Object.assign(base.agg, s.agg || {});
+  if (!Array.isArray(S.curve) || !S.curve.length) S.curve = base.curve;
+  if (!Array.isArray(S.fills)) S.fills = [];
+  if (!Array.isArray(S.trades)) S.trades = [];
+  trimState();
+  return true;
+}
 function loadState() {
+  const res = {cfgOk: false, stateOk: false, ivOk: false};
   try {
-    const c = JSON.parse(localStorage.getItem(K_CFG) || "null");
-    if (c && typeof c === "object") {
-      CFG = Object.assign({}, DEF_CFG, c);
-      if (STRATS.indexOf(CFG.strategy) < 0) CFG.strategy = "V8";   /* legacy S2/S3 → V8 */
-      if (!(CFG.slAtr > 0)) CFG.slAtr = DEF_CFG.slAtr;
-      if (!(CFG.tpAtr > 0)) CFG.tpAtr = DEF_CFG.tpAtr;
-      if (CFG.feeMode !== "taker" && CFG.feeMode !== "maker") CFG.feeMode = DEF_CFG.feeMode;   /* v3 A2: Maker 기본 */
-      if (typeof CFG.volTarget !== "boolean") CFG.volTarget = true;                          /* v3 A1: 기본 ON */
-    }
-  } catch (e) {}
+    const raw = localStorage.getItem(K_CFG);
+    if (raw) { if (applyCfgObj(JSON.parse(raw))) res.cfgOk = true; }
+  } catch (e) { console.warn("[QUANT144] localStorage CFG 읽기/파싱 실패 — IndexedDB 복구를 시도합니다", e); }
   try {
-    const s = JSON.parse(localStorage.getItem(K_STATE) || "null");
-    if (s && s.v === 1) {
-      const base = freshState(isNum(s.capital) ? s.capital : CFG.capital);
-      S = Object.assign(base, s);
-      S.agg = Object.assign(base.agg, s.agg || {});
-      if (!Array.isArray(S.curve) || !S.curve.length) S.curve = base.curve;
-      if (!Array.isArray(S.fills)) S.fills = [];
-      if (!Array.isArray(S.trades)) S.trades = [];
-    }
-  } catch (e) {}
+    const raw = localStorage.getItem(K_STATE);
+    if (raw) { if (applyStateObj(JSON.parse(raw))) res.stateOk = true; }
+  } catch (e) { console.warn("[QUANT144] localStorage STATE 읽기/파싱 실패 — IndexedDB 복구를 시도합니다", e); }
+  try { res.ivOk = validIv(localStorage.getItem(K_IV)); } catch (e) { console.warn("[QUANT144] localStorage 읽기 실패 (interval)", e); }
+  STORE.ls = res;
+  return res;
+}
+
+/* --- IndexedDB 미러 (quant144-orbit-db / store kv) — localStorage 가 비거나 깨져도 여기서 되살린다 --- */
+function idbOpen() {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === "undefined") { console.warn("[QUANT144] IndexedDB 미지원 — localStorage 단일 저장으로 동작"); resolve(null); return; }
+    let req;
+    try { req = indexedDB.open(DB_NAME, DB_VER); } catch (e) { console.warn("[QUANT144] IndexedDB 열기 실패", e); resolve(null); return; }
+    req.onupgradeneeded = () => { try { const db = req.result; if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE); } catch (e) { console.warn("[QUANT144] IndexedDB 스토어 생성 실패", e); } };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => { console.warn("[QUANT144] IndexedDB 열기 오류", req.error); resolve(null); };
+    req.onblocked = () => { console.warn("[QUANT144] IndexedDB blocked — 다른 탭이 DB를 붙잡고 있음"); resolve(null); };
+  });
+}
+function idbGet(key) {
+  return new Promise((resolve) => {
+    const db = STORE.idb;
+    if (!db) { resolve(null); return; }
+    try {
+      const tx = db.transaction(DB_STORE, "readonly");
+      const rq = tx.objectStore(DB_STORE).get(key);
+      rq.onsuccess = () => resolve(rq.result == null ? null : rq.result);
+      rq.onerror = () => { console.warn("[QUANT144] IndexedDB 읽기 오류", rq.error); resolve(null); };
+    } catch (e) { console.warn("[QUANT144] IndexedDB 읽기 실패", e); resolve(null); }
+  });
+}
+function idbWriteSnapshot(payload) {
+  const db = STORE.idb;
+  if (!db) return;
+  let snap = payload;
+  if (!snap) {
+    try { trimState(); snap = {cfg: JSON.stringify(CFG), state: JSON.stringify(S), iv: validIv(market.interval) ? market.interval : "1m"}; }
+    catch (e) { console.warn("[QUANT144] IndexedDB 미러 직렬화 실패", e); return; }
+  }
+  try {
+    const tx = db.transaction(DB_STORE, "readwrite");
+    const st = tx.objectStore(DB_STORE);
+    st.put(snap.cfg, K_CFG);
+    st.put(snap.state, K_STATE);
+    st.put(snap.iv, K_IV);
+    st.put(Date.now(), "orbit:v1:savedAt");
+    tx.oncomplete = () => { STORE.idbOk = true; };
+    tx.onerror = () => { STORE.idbOk = false; STORE.lastErr = "IndexedDB: " + ((tx.error && tx.error.name) || "error"); console.warn("[QUANT144] IndexedDB 미러 저장 실패 — localStorage 상태로 계속 동작", tx.error); };
+    tx.onabort = () => { STORE.idbOk = false; STORE.lastErr = "IndexedDB: abort"; console.warn("[QUANT144] IndexedDB 미러 저장 중단", tx.error); };
+  } catch (e) { STORE.idbOk = false; STORE.lastErr = "IndexedDB: " + ((e && e.name) || e); console.warn("[QUANT144] IndexedDB 미러 저장 실패", e); }
+}
+let idbMirrorTimer = 0;
+function idbMirror(payload) {
+  if (!STORE.idb) return;
+  if (idbMirrorTimer) clearTimeout(idbMirrorTimer);
+  idbMirrorTimer = setTimeout(() => { idbMirrorTimer = 0; idbWriteSnapshot(payload); }, 20);
+}
+async function idbRestoreMissing(ls) {
+  const need = {cfg: !ls.cfgOk, state: !ls.stateOk, iv: !ls.ivOk};
+  if (!need.cfg && !need.state && !need.iv) { idbWriteSnapshot(); return false; }   /* localStorage 정상 → 그대로 미러만 최신화 */
+  const c = need.cfg ? await idbGet(K_CFG) : null;
+  const s = need.state ? await idbGet(K_STATE) : null;
+  const iv = need.iv ? await idbGet(K_IV) : null;
+  let restored = false;
+  if (need.cfg && typeof c === "string") { try { if (applyCfgObj(JSON.parse(c))) restored = true; } catch (e) { console.warn("[QUANT144] IndexedDB CFG 복구 실패", e); } }
+  if (need.state && typeof s === "string") { try { if (applyStateObj(JSON.parse(s))) restored = true; } catch (e) { console.warn("[QUANT144] IndexedDB STATE 복구 실패", e); } }
+  if (need.iv && validIv(iv)) { market.interval = iv; restored = true; }
+  if (restored) {
+    STORE.restoredFromIdb = true;
+    console.info("[QUANT144] localStorage 스냅샷이 없어 IndexedDB에서 복구했습니다", {cfg: !!(need.cfg && typeof c === "string"), state: !!(need.state && typeof s === "string"), iv: !!(need.iv && validIv(iv))});
+    persist();   /* localStorage 에도 다시 기록 — 다음 부팅은 동기 로드 */
+  } else {
+    idbWriteSnapshot();   /* 첫 실행 · 빈 저장소 → 현재 기본 상태를 미러에 시드 */
+    /* v3.0.0 의 sessionStorage 레거시 값(또는 기본 1m)을 localStorage orbit:v1:interval 로 승계 */
+    if (need.iv) { try { localStorage.setItem(K_IV, validIv(market.interval) ? market.interval : "1m"); STORE.ls.ivOk = true; } catch (e) { console.warn("[QUANT144] interval 을 localStorage 로 승계 실패", e); } }
+  }
+  return restored;
+}
+function persistNow() {
+  persist();
+  if (idbMirrorTimer) { clearTimeout(idbMirrorTimer); idbMirrorTimer = 0; }
+  idbWriteSnapshot();
 }
 function persist() {
-  try { localStorage.setItem(K_CFG, JSON.stringify(CFG)); localStorage.setItem(K_STATE, JSON.stringify(S)); } catch (e) {}
+  let cfgStr, stateStr;
+  try { trimState(); cfgStr = JSON.stringify(CFG); stateStr = JSON.stringify(S); }
+  catch (e) { console.warn("[QUANT144] 상태 직렬화 실패 — 저장 생략, 메모리 상태 유지", e); return false; }
+  const iv = validIv(market.interval) ? market.interval : "1m";
+  try {
+    localStorage.setItem(K_CFG, cfgStr);
+    localStorage.setItem(K_STATE, stateStr);
+    localStorage.setItem(K_IV, iv);
+    STORE.lsOk = true;
+  } catch (e) {
+    STORE.lsOk = false; STORE.lastErr = "localStorage: " + ((e && e.name) || e);
+    console.warn("[QUANT144] localStorage 저장 실패 — 메모리 상태는 유지하고 IndexedDB 미러로 복구합니다", e);
+  }
+  STORE.lastPersistAt = Date.now();
+  idbMirror({cfg: cfgStr, state: stateStr, iv: iv});
+  return true;
+}
+function requestPersistentStorage() {
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === "function") {
+      navigator.storage.persist().then((granted) => {
+        STORE.persistGranted = !!granted;
+        if (!granted) console.warn("[QUANT144] 영구 저장 권한이 거부됨 — 저장 공간이 부족하면 브라우저가 데이터를 정리할 수 있습니다");
+      }).catch((e) => console.warn("[QUANT144] 영구 저장 권한 요청 실패", e));
+    }
+  } catch (e) { console.warn("[QUANT144] 영구 저장 권한 요청 오류", e); }
+}
+function installLifecyclePersist() {
+  /* 앱이 백그라운드로 내려가거나 닫히는 순간 즉시 저장 — Android 가 프로세스를 수거해도 값이 남는다 */
+  window.addEventListener("pagehide", persistNow);
+  window.addEventListener("beforeunload", persistNow);
+  document.addEventListener("freeze", persistNow);
 }
 
 /* ------------------------------ market feed ------------------------------ */
 const market = {
-  interval: (function () { try { const v = sessionStorage.getItem(K_IV); return (v === "5m" || v === "4h") ? v : "1m"; } catch (e) { return "1m"; } })(),
+  interval: readIvFromStorage(),
   candles: [], price: 0, prevPrice: 0,
   mode: "NONE",        // LIVE | PARTIAL | SIM | NONE
   source: "", latencyMs: 0, lastOkAt: 0, cgAnchor: null,
@@ -2019,7 +2163,11 @@ function syncDefInputs() {
   tpEl.disabled = noTp;
   tpEl.style.opacity = noTp ? ".45" : "";
   const lab = document.querySelector('label[for="inTpDef"]');
-  if (lab) lab.textContent = noTp ? "TP · 사용 안 함 (" + (CFG.strategy === "V8" ? "2.5×ATR 추적손절" : "지표 청산") + ")" : "TP · ATR ×";
+  /* v3.0.1: "TP · 사용 안 함 (2.5×ATR 추적손절)" 이 좁은 칸에서 어색하게 두 줄로 끊기던 라벨 — 괄호 앞에서 의도적으로 두 줄 정리 (SL 라벨과 같은 높이 24px 로 입력칸 정렬 유지) */
+  if (lab) {
+    if (!noTp) lab.textContent = "TP · ATR ×";
+    else lab.innerHTML = "TP · 사용 안 함<br>(" + (CFG.strategy === "V8" ? "2.5×ATR 추적손절" : "지표 청산") + ")";
+  }
 }
 function updateDefPreview() {
   const chip = $("#defRrChip");
@@ -2957,7 +3105,7 @@ function bindUI() {
     const iv = b.dataset.iv;
     if (iv === market.interval) return;
     market.interval = iv;
-    try { sessionStorage.setItem(K_IV, iv); } catch (e) {}
+    persist();   /* v3.0.1: localStorage(orbit:v1:interval) + IndexedDB 미러 — 재접속해도 선택한 타임프레임 유지 */
     market.candles = []; market.closedKey = ""; market.mode = "NONE"; market.simForInterval = null; market.directCooldownUntil = 0;
     renderAll();
     poll();
@@ -3048,7 +3196,10 @@ function bindUI() {
   });
   $("#btnSaveDef").addEventListener("click", () => commitDefSltp(true));
   window.addEventListener("resize", () => { drawChart(); drawEquity(); drawBt5Equity(); });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) { renderAll(); if (Date.now() - market.lastPollAt > 2500) poll(); if (Date.now() - SIG.lastAt > 15000) pollSig(); } });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { persistNow(); return; }   /* 화면이 내려가는 순간 즉시 저장 */
+    renderAll(); if (Date.now() - market.lastPollAt > 2500) poll(); if (Date.now() - SIG.lastAt > 15000) pollSig();
+  });
 }
 
 function resetAccount(capital) {
@@ -3083,6 +3234,7 @@ function tickClock() {
 setInterval(tickClock, 500);
 
 setInterval(() => {
+  if (!booted) return;   /* v3.0.1: 저장 스냅샷(IndexedDB 복구 포함) 복원이 끝난 뒤에만 피드·감시를 시작 */
   if (market.mode === "SIM" || market.mode === "PARTIAL") {
     simTick();
     onMarketUpdate();
@@ -3257,7 +3409,7 @@ function initBacktest5() {
 
 
 /* ------------------------------ PWA: 설치 · 버전 체크 · 원터치 자동 업데이트 ------------------------------ */
-const APP_VERSION = "3.0.0";
+const APP_VERSION = "3.0.1";
 const UPDATE_POLL_MS = 5 * 60 * 1000;
 const upd = {latest: null, checking: false, applying: false};
 function cmpVer(a, b) {
@@ -3302,10 +3454,13 @@ async function applyUpdate() {
   upd.applying = true;
   const bn = $("#updateBanner");
   if (bn) { bn.classList.add("busy"); bn.innerHTML = '<i class="upd-dot"></i><span>업데이트 적용 중… 캐시를 비우고 새 버전을 불러옵니다</span>'; }
+  /* v3.0.1: 리로드 직전 현재 상태를 이중 저장에 확정하고, Cache Storage(quant144-orbit-* 껍데기 캐시)만 비운다.
+     localStorage · IndexedDB(모의계좌 상태·설정)는 절대 건드리지 않는다 — 같은 출처의 다른 앱 캐시도 지우지 않는다. */
+  try { persistNow(); } catch (e) {}
   try {
     if (window.caches && caches.keys) {
       const keys = await caches.keys();
-      await Promise.all(keys.map(k => caches.delete(k)));
+      await Promise.all(keys.filter(k => k.indexOf("quant144-orbit-") === 0).map(k => caches.delete(k)));
     }
   } catch (e) {}
   try {
@@ -3373,8 +3528,11 @@ function initPwa() {
 }
 
 /* ------------------------------ boot ------------------------------ */
-function boot() {
-  loadState();
+async function boot() {
+  /* 1) localStorage 동기 로드 (v3.0.0 데이터 100% 하위 호환) → 2) 비었거나 깨졌으면 IndexedDB 스냅샷에서 복구 */
+  try { loadState(); } catch (e) { console.warn("[QUANT144] 상태 로드 실패", e); }
+  try { STORE.idb = await idbOpen(); } catch (e) { STORE.idb = null; console.warn("[QUANT144] IndexedDB 초기화 실패", e); }
+  if (STORE.idb) { try { await idbRestoreMissing(STORE.ls); } catch (e) { console.warn("[QUANT144] IndexedDB 복구 실패", e); } }
   buildModuleTiles();
   initOrbit();
   bindUI();
@@ -3386,12 +3544,15 @@ function boot() {
   initBacktest5();
   renderBacktest5();
   // start feeds: chart price feed + the fixed 4H/1D signal feed
+  booted = true;
   poll();
   pollSig();
   initPwa();
-  window.Q144 = {version: () => APP_VERSION, checkForUpdate: checkForUpdate, applyUpdate: applyUpdate, state: () => S, cfg: () => CFG, market: market, ind: () => ind, sig: () => SIG, sigInd: () => SIG.ind, openPosition: openPosition, closePosition: closePosition, poll: poll, pollSig: pollSig, enterSim: enterSim, enterSigSim: enterSigSim, resetAccount: resetAccount, checkStops: checkStops, evalAuto: evalAuto, recomputeIndicators: recomputeIndicators, recomputeSigInd: recomputeSigInd, onSigUpdate: onSigUpdate, updateTrailing: updateTrailing, getSignal: getSignal, orbit: orbit, persist: persist, applySltp: applySltpFromInputs, bt5: bt5, renderBacktest5: renderBacktest5, volScaleOf: volScaleOf, liveVolScale: liveVolScale, liveRv120: liveRv120, riskThermo: riskThermo, renderVolTarget: renderVolTarget, renderRiskThermo: renderRiskThermo, renderAll: renderAll, sltp: {be: applyBreakEven, tpExtend: applyTpExtend, restoreAuto: restoreAutoSltp, setAuto: setAutoSlTp}};
+  requestPersistentStorage();
+  installLifecyclePersist();
+  window.Q144 = {version: () => APP_VERSION, checkForUpdate: checkForUpdate, applyUpdate: applyUpdate, state: () => S, cfg: () => CFG, market: market, ind: () => ind, sig: () => SIG, sigInd: () => SIG.ind, openPosition: openPosition, closePosition: closePosition, poll: poll, pollSig: pollSig, enterSim: enterSim, enterSigSim: enterSigSim, resetAccount: resetAccount, checkStops: checkStops, evalAuto: evalAuto, recomputeIndicators: recomputeIndicators, recomputeSigInd: recomputeSigInd, onSigUpdate: onSigUpdate, updateTrailing: updateTrailing, getSignal: getSignal, orbit: orbit, persist: persist, persistNow: persistNow, storage: STORE, keys: {state: K_STATE, cfg: K_CFG, interval: K_IV, db: DB_NAME, store: DB_STORE}, caps: STATE_CAP, applySltp: applySltpFromInputs, bt5: bt5, renderBacktest5: renderBacktest5, volScaleOf: volScaleOf, liveVolScale: liveVolScale, liveRv120: liveRv120, riskThermo: riskThermo, renderVolTarget: renderVolTarget, renderRiskThermo: renderRiskThermo, renderAll: renderAll, sltp: {be: applyBreakEven, tpExtend: applyTpExtend, restoreAuto: restoreAutoSltp, setAuto: setAutoSlTp}};
 }
-boot();
+boot().catch((e) => console.error("[QUANT144] boot 실패", e));
 </script>
 </body>
 </html>

@@ -1,10 +1,12 @@
-/* QUANT 144 · ORBIT — Service Worker (설치형 PWA 껍데기 캐시 + 자동 업데이트 알림)
+/* QUANT 144 · ORBIT v3.0.1 — Service Worker (설치형 PWA 껍데기 캐시 + 자동 업데이트 알림)
+ *
+ *  - 이 워커는 Cache Storage(quant144-orbit-*)만 다룬다. localStorage · IndexedDB 는 절대 삭제하지 않는다.
  *
  *  - 같은 출처(앱 껍데기: index.html · manifest.json · 아이콘): 캐시해서 오프라인에서도 앱이 열림
  *  - version.json: 항상 Network-First / no-store (새 버전이 있으면 클라이언트에 postMessage)
  *  - OKX 등 거래소 API(다른 출처): 절대 캐시하지 않고 항상 라이브 네트워크
  */
-const SW_VERSION = "3.0.0";
+const SW_VERSION = "3.0.1";
 const CACHE_NAME = "quant144-orbit-v" + SW_VERSION;
 const PRECACHE = [
   "./",
@@ -26,8 +28,10 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
+    /* Cache Storage 중 이 앱 껍데기 캐시(quant144-orbit-*)만 정리한다.
+       같은 출처의 다른 앱 캐시, 그리고 localStorage · IndexedDB(모의계좌 상태·설정)는 절대 건드리지 않는다. */
     const keys = await caches.keys();
-    await Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)));
+    await Promise.all(keys.filter((k) => k.indexOf("quant144-orbit-") === 0 && k !== CACHE_NAME).map((k) => caches.delete(k)));
     try { await self.clients.claim(); } catch (e) {}
   })());
 });
